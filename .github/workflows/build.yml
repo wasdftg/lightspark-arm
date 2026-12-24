@@ -1,0 +1,57 @@
+name: Build Lightspark ARM64
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout upstream lightspark
+        uses: actions/checkout@v4
+        with:
+          repository: lightspark/lightspark
+          ref: master
+          path: src
+          fetch-depth: 1
+
+      - name: Checkout this repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ ninja-build nasm ccache \
+            libsdl2-dev libavcodec-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev libcairo2-dev libcurl4-gnutls-dev \
+            libfreetype-dev libjpeg-dev libpng-dev zlib1g-dev liblzma-dev \
+            libfontconfig-dev librtmp-dev libglew-dev libgl1-mesa-dev libglu1-mesa-dev
+
+      - name: Apply patches
+        run: |
+          cd src
+          shopt -s nullglob
+          for p in ../repo/patches/*.patch ../repo/*.patch; do
+            echo "== applying $p"
+            patch -p1 --batch < "$p"
+          done
+
+      - name: Configure and build
+        run: |
+          cd src
+          mkdir -p build && cd build
+          cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LLVM=FALSE ..
+          ninja -j$(nproc)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightspark-arm64
+          path: |
+            src/build/**/bin/lightspark
+            src/build/**/*.so
+            src/build/**/*.so.*
+          if-no-files-found: warn
