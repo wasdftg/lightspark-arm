@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
@@ -24,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ ninja-build nasm ccache \
+          sudo apt-get install -y cmake g++ ninja-build nasm ccache zip \
             libsdl2-dev libavcodec-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev libcairo2-dev libcurl4-gnutls-dev \
             libfreetype-dev libjpeg-dev libpng-dev zlib1g-dev liblzma-dev \
@@ -34,7 +37,7 @@ jobs:
         run: |
           cd src
           shopt -s nullglob
-          for p in ../repo/patches/*.patch ../repo/*.patch; do
+          for p in ../repo/patches/*.patch ../repo/*.patch ../repo/.github/workflows/*.patch; do
             echo "== applying $p"
             patch -p1 --batch < "$p"
           done
@@ -46,12 +49,25 @@ jobs:
           cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LLVM=FALSE ..
           ninja -j$(nproc)
 
+      - name: Package
+        run: |
+          cd src/build
+          find . -type f \( -name lightspark -o -name '*.so*' \) | tee /tmp/files.txt
+          zip -@ lightspark-arm64.zip < /tmp/files.txt
+          sha256sum lightspark-arm64.zip
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: lightspark-arm64
-          path: |
-            src/build/**/bin/lightspark
-            src/build/**/*.so
-            src/build/**/*.so.*
+          path: src/build/lightspark-arm64.zip
           if-no-files-found: warn
+
+      - name: Publish to Release (public direct link)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd src/build
+          gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create nightly --repo "$GITHUB_REPOSITORY" --title "nightly" --notes "auto build" --latest=false
+          gh release upload nightly lightspark-arm64.zip --repo "$GITHUB_REPOSITORY" --clobber
