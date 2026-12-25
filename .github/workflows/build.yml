@@ -37,7 +37,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get install -y cmake g++ ninja-build nasm ccache zip gh pkg-config \
+          apt-get install -y cmake g++ ninja-build nasm ccache zip gh pkg-config patch \
             libsdl2-dev libavcodec-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev libcairo2-dev libcurl4-gnutls-dev \
             libfreetype-dev libjpeg-dev libpng-dev zlib1g-dev liblzma-dev \
@@ -118,7 +118,7 @@ jobs:
 
       - name: Install dependencies (GLES3)
         run: |
-          apt-get install -y cmake g++ ninja-build nasm zip gh pkg-config \
+          apt-get install -y cmake g++ ninja-build nasm zip gh pkg-config patch \
             libsdl2-dev libavcodec-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev libcairo2-dev libcurl4-gnutls-dev \
             libfreetype-dev libjpeg-dev libpng-dev zlib1g-dev liblzma-dev \
@@ -162,6 +162,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd src/build
-          gh release view nightly-gles3 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create nightly-gles3 --repo "$GITHUB_REPOSITORY" --title "nightly-gles3" --notes "auto build" --latest=false
-          gh release upload nightly-gles3 lightspark-arm64-gles3.zip --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view
