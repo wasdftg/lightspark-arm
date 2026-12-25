@@ -1,37 +1,82 @@
+diff --git a/src/asobject.cpp b/src/asobject.cpp
+index ec08ab2..c5302b5 100644
+--- a/src/asobject.cpp
++++ b/src/asobject.cpp
+@@ -1928,6 +1928,18 @@ ASFUNCTIONBODY_ATOM(ASObject,_constructorNotInstantiatable)
+ 	createError<ArgumentError>(wrk,kCantInstantiateError, asAtomHandler::toObject(obj,wrk)->getClassName()+"$");
+ }
+ 
++void ASObject::reportUnsetSlot(unsigned int n, unsigned int slotcount) const
++{
++	// one-shot diagnostic: an unset slot returns undefined (flash semantics), but
++	// if this fires for many different classes the getslot specialization is
++	// probably using a slot id from a layout that does not match the object.
++	static bool warned = false;
++	if (warned)
++		return;
++	warned = true;
++	LOG(LOG_ERROR,"getSlotNoCheck: unset slot "<<n<<" (slotcount="<<slotcount<<") on class "<<getClassName()<<", returning undefined");
++}
++
+ void ASObject::initSlot(unsigned int n, variable* v)
+ {
+ 	Variables.initSlot(n,v);
 diff --git a/src/asobject.h b/src/asobject.h
-index 034bf9c..6a72194 100644
+index 434a35d..35fe2de 100644
 --- a/src/asobject.h
 +++ b/src/asobject.h
-@@ -818,10 +818,27 @@ public:
+@@ -812,10 +812,26 @@ public:
  	{
  		return slots_vars[n-1];
  	}
 +	// n is a 0-based slot index: the optimizer stores `slotid-1` as the
 +	// instruction argument, whereas getSlot()/getSlotVar()/getSlotKind() take
-+	// 1-based slot ids. When a getslot was specialized against a class layout
-+	// that does not match the runtime object (different slot count), n could
-+	// exceed slotcount and slots_vars[n] dereferenced a wild variable*
-+	// (SIGSEGV in abc_getslot_local_localresult). Clamp to undefined instead.
++	// 1-based slot ids.
++	//
++	// slots_vars[] may legitimately contain holes: initSlot() reserves the vector
++	// up to the highest slot id seen so far, so a sparse slot layout (or an object
++	// whose constructor has not yet run the trait initialisation for that slot)
++	// leaves nullptr entries. Dereferencing one used to crash the interpreter
++	// (variable::getVar on 0x0, SIGSEGV in abc_getslot_local_localresult).
++	FORCE_INLINE bool hasSlotNoCheck(unsigned int n) const
++	{
++		return n < slots_vars.size() && slots_vars[n] != nullptr;
++	}
  	FORCE_INLINE asAtom getSlotNoCheck(unsigned int n)
  	{
-+		if (n >= slotcount)
-+		{
-+			static bool warned = false;
-+			if (!warned)
-+			{
-+				warned = true;
-+				LOG(LOG_ERROR,"getSlotNoCheck: slot index "<<n<<" out of range (slotcount="<<slotcount<<"), returning undefined");
-+			}
++		if (!hasSlotNoCheck(n))
 +			return asAtomHandler::undefinedAtom;
-+		}
  		return slots_vars[n]->getVar();
  	}
 +
  	FORCE_INLINE TRAIT_KIND getSlotKind(unsigned int n)
  	{
  		assert_and_throw(n > 0 && n <= slotcount);
+@@ -1236,6 +1252,13 @@ public:
+ 	}
+ 	FORCE_INLINE asAtom getSlotNoCheck(unsigned int n)
+ 	{
++		if (!Variables.hasSlotNoCheck(n))
++		{
++			// Unset slot: ActionScript reads it as undefined. Report it once so a
++			// genuinely wrong getslot specialization does not go unnoticed.
++			reportUnsetSlot(n, Variables.slotcount);
++			return asAtomHandler::undefinedAtom;
++		}
+ 		return Variables.getSlotNoCheck(n);
+ 	}
+ 	FORCE_INLINE TRAIT_KIND getSlotKind(unsigned int n)
+@@ -1355,6 +1378,8 @@ public:
+ 
+ 	/* Helper function for calling getClass()->getQualifiedClassName() */
+ 	virtual tiny_string getClassName() const;
++	// logs the first unset-slot access in the process (diagnostic only)
++	void reportUnsetSlot(unsigned int n, unsigned int slotcount) const;
+ 
+ 	ASFUNCTION_ATOM(generator);
+ 
 diff --git a/src/parsing/tags.cpp b/src/parsing/tags.cpp
-index 3a483d3..c5c41b9 100644
+index b282445..d989db1 100644
 --- a/src/parsing/tags.cpp
 +++ b/src/parsing/tags.cpp
 @@ -295,6 +295,9 @@ Tag* TagFactory::readTag(RootMovieClip* root, DefineSpriteTag *sprite)
@@ -44,7 +89,7 @@ index 3a483d3..c5c41b9 100644
  			case 91:
  				ret=new DefineFont4Tag(h,f,root);
  				break;
-@@ -3239,6 +3242,72 @@ DefineBitsJPEG3Tag::~DefineBitsJPEG3Tag()
+@@ -3233,6 +3236,72 @@ DefineBitsJPEG3Tag::~DefineBitsJPEG3Tag()
  	delete[] alphaData;
  }
  
@@ -138,6 +183,29 @@ index 17c68b7..b244a3d 100644
  class DefineScalingGridTag: public ControlTag
  {
  public:
+diff --git a/src/scripting/flash/display/FrameContainer.cpp b/src/scripting/flash/display/FrameContainer.cpp
+index 4ed944f..366706d 100644
+--- a/src/scripting/flash/display/FrameContainer.cpp
++++ b/src/scripting/flash/display/FrameContainer.cpp
+@@ -29,6 +29,7 @@
+ #include "scripting/toplevel/Array.h"
+ #include "scripting/toplevel/ASString.h"
+ #include "scripting/toplevel/Integer.h"
++#include "scripting/toplevel/UInteger.h"
+ 
+ 
+ using namespace std;
+@@ -45,8 +46,8 @@ FrameLabel::FrameLabel(ASWorker* wrk, Class_base* c, const FrameLabel_data& data
+ void FrameLabel::sinit(Class_base* c)
+ {
+ 	CLASS_SETUP_NO_CONSTRUCTOR(c, ASObject, CLASS_SEALED | CLASS_FINAL);
+-	c->setDeclaredMethodByQName("frame","",c->getSystemState()->getBuiltinFunction(_getFrame),GETTER_METHOD,true);
+-	c->setDeclaredMethodByQName("name","",c->getSystemState()->getBuiltinFunction(_getName),GETTER_METHOD,true);
++	c->setDeclaredMethodByQName("frame","",c->getSystemState()->getBuiltinFunction(_getFrame,0,Class<UInteger>::getClassUninitialized(c->getSystemState())),GETTER_METHOD,true);
++	c->setDeclaredMethodByQName("name","",c->getSystemState()->getBuiltinFunction(_getName,0,Class<ASString>::getClassUninitialized(c->getSystemState())),GETTER_METHOD,true);
+ }
+ 
+ ASFUNCTIONBODY_ATOM(FrameLabel,_getFrame)
 diff --git a/src/scripting/flash/display/Loader.cpp b/src/scripting/flash/display/Loader.cpp
 index 94ff19a..0cab449 100644
 --- a/src/scripting/flash/display/Loader.cpp
@@ -234,6 +302,19 @@ index 386d525..685dcdf 100644
  	}
  }
  void Timer::startTimer(ASWorker* wrk)
+diff --git a/src/scripting/toplevel/Array.cpp b/src/scripting/toplevel/Array.cpp
+index 2fc4376..a0c20e3 100644
+--- a/src/scripting/toplevel/Array.cpp
++++ b/src/scripting/toplevel/Array.cpp
+@@ -135,7 +135,7 @@ void Array::sinit(Class_base* c)
+ 	c->setDeclaredMethodByQName("push",AS3,c->getSystemState()->getBuiltinFunction(_push_as3,1),NORMAL_METHOD,true);
+ 	c->setDeclaredMethodByQName("reverse",AS3,c->getSystemState()->getBuiltinFunction(_reverse),NORMAL_METHOD,true);
+ 	c->setDeclaredMethodByQName("shift",AS3,c->getSystemState()->getBuiltinFunction(shift),NORMAL_METHOD,true);
+-	c->setDeclaredMethodByQName("slice",AS3,c->getSystemState()->getBuiltinFunction(slice,2),NORMAL_METHOD,true);
++	c->setDeclaredMethodByQName("slice",AS3,c->getSystemState()->getBuiltinFunction(slice,2,Class<Array>::getClassUninitialized(c->getSystemState())),NORMAL_METHOD,true);
+ 	c->setDeclaredMethodByQName("some",AS3,c->getSystemState()->getBuiltinFunction(some,1),NORMAL_METHOD,true);
+ 	c->setDeclaredMethodByQName("sort",AS3,c->getSystemState()->getBuiltinFunction(_sort),NORMAL_METHOD,true);
+ 	c->setDeclaredMethodByQName("sortOn",AS3,c->getSystemState()->getBuiltinFunction(sortOn),NORMAL_METHOD,true);
 diff --git a/src/scripting/toplevel/toplevel.cpp b/src/scripting/toplevel/toplevel.cpp
 index 5a488b7..6cd21b8 100644
 --- a/src/scripting/toplevel/toplevel.cpp
