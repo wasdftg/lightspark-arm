@@ -1,8 +1,13 @@
-name: Build Lightspark ARM64
+name: Build Lightspark ARM64 (Debian 13)
 
 on:
   push:
   workflow_dispatch:
+    inputs:
+      gles3:
+        description: "同时构建 GLES3 变体（桌面 GL 渲染异常时用来对比）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -10,7 +15,13 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
+    container: debian:trixie
     steps:
+      - name: Install git + certs
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git
+
       - name: Checkout upstream lightspark
         uses: actions/checkout@v4
         with:
@@ -26,8 +37,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake g++ ninja-build nasm ccache zip \
+          apt-get install -y cmake g++ ninja-build nasm ccache zip gh pkg-config \
             libsdl2-dev libavcodec-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev libcairo2-dev libcurl4-gnutls-dev \
             libfreetype-dev libjpeg-dev libpng-dev zlib1g-dev liblzma-dev \
@@ -35,26 +45,37 @@ jobs:
 
       - name: Apply patches
         run: |
-          cd src
+          set -e
           shopt -s nullglob
-          for p in ../repo/patches/*.patch ../repo/*.patch ../repo/.github/workflows/*.patch; do
+          cd src
+          for p in ../repo/patches/*.patch ../repo/*.patch; do
             echo "== applying $p"
-            patch -p1 --batch < "$p"
+            patch -p1 --batch --forward --dry-run < "$p" || { echo "PATCH DRY-RUN FAILED: $p"; exit 1; }
+            patch -p1 --batch --forward < "$p" || { echo "PATCH FAILED: $p"; exit 1; }
           done
+          git status --porcelain || true
 
-      - name: Configure and build
+      - name: Configure and build (desktop GL)
         run: |
           cd src
           mkdir -p build && cd build
-          cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LLVM=FALSE ..
+          cmake -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_LLVM=FALSE ..
           ninja -j$(nproc)
+
+      - name: Print build info
+        run: |
+          cd src/build
+          echo "== cmake flags"
+          grep -E "^ENABLE_(GLES2|GLES3|LLVM)|^CMAKE_BUILD_TYPE" CMakeCache.txt || true
+          echo "== artifacts"
+          find . \( -name lightspark -o -name '*.so*' \) | sort
 
       - name: Package
         run: |
           cd src/build
-          find . -type f \( -name lightspark -o -name '*.so*' \) | tee /tmp/files.txt
-          zip -@ lightspark-arm64.zip < /tmp/files.txt
-          sha256sum lightspark-arm64.zip
+          find . \( -name lightspark -o -name '*.so*' \) | tee /tmp/files.txt
+          zip -y -@ lightspark-arm64.zip < /tmp/files.txt
+          sha256sum lightspark-arm64.zip | tee /tmp/sha.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -63,7 +84,7 @@ jobs:
           path: src/build/lightspark-arm64.zip
           if-no-files-found: warn
 
-      - name: Publish to Release (public direct link)
+      - name: Publish to Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -71,3 +92,76 @@ jobs:
           gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create nightly --repo "$GITHUB_REPOSITORY" --title "nightly" --notes "auto build" --latest=false
           gh release upload nightly lightspark-arm64.zip --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-gles3:
+    if: github.event_name == 'workflow_dispatch' && inputs.gles3
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    steps:
+      - name: Install git + certs
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git
+
+      - name: Checkout upstream lightspark
+        uses: actions/checkout@v4
+        with:
+          repository: lightspark/lightspark
+          ref: 58e718f53f022d28a261df14902b422cb2085724
+          path: src
+          fetch-depth: 1
+
+      - name: Checkout this repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Install dependencies (GLES3)
+        run: |
+          apt-get install -y cmake g++ ninja-build nasm zip gh pkg-config \
+            libsdl2-dev libavcodec-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev libcairo2-dev libcurl4-gnutls-dev \
+            libfreetype-dev libjpeg-dev libpng-dev zlib1g-dev liblzma-dev \
+            libfontconfig-dev librtmp-dev libgles2-mesa-dev libegl1-mesa-dev \
+            libgl1-mesa-dev libglew-dev libglu1-mesa-dev
+
+      - name: Apply patches
+        run: |
+          set -e
+          shopt -s nullglob
+          cd src
+          for p in ../repo/patches/*.patch ../repo/*.patch; do
+            echo "== applying $p"
+            patch -p1 --batch --forward --dry-run < "$p" || { echo "PATCH DRY-RUN FAILED: $p"; exit 1; }
+            patch -p1 --batch --forward < "$p" || { echo "PATCH FAILED: $p"; exit 1; }
+          done
+
+      - name: Configure and build (GLES3)
+        run: |
+          cd src
+          mkdir -p build && cd build
+          cmake -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_LLVM=FALSE -DENABLE_GLES3=TRUE ..
+          ninja -j$(nproc)
+
+      - name: Package GLES3
+        run: |
+          cd src/build
+          find . \( -name lightspark -o -name '*.so*' \) | tee /tmp/files.txt
+          zip -y -@ lightspark-arm64-gles3.zip < /tmp/files.txt
+          sha256sum lightspark-arm64-gles3.zip
+
+      - name: Upload GLES3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightspark-arm64-gles3
+          path: src/build/lightspark-arm64-gles3.zip
+          if-no-files-found: warn
+
+      - name: Publish GLES3 to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd src/build
+          gh release view nightly-gles3 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create nightly-gles3 --repo "$GITHUB_REPOSITORY" --title "nightly-gles3" --notes "auto build" --latest=false
+          gh release upload nightly-gles3 lightspark-arm64-gles3.zip --repo "$GITHUB_REPOSITORY" --clobber
